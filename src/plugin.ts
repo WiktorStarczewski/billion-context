@@ -2367,9 +2367,9 @@ export async function handlePluginStatus(conversationId: string, res: import("no
         // isolates pruned originals on one scale.
         panel = buildStatusPanel({
             version: `billion-context@${PROXY_VERSION}${BUILD_COMMIT && BUILD_COMMIT !== "unknown" ? ` (${BUILD_COMMIT})` : ""} · pack: ${session.meta.activePack ?? "default"}${deps.inlineLane ? " · inline" : ""}${deps.webOrigin ? ` · via ${deps.webOrigin}` : ""}`,
-            // #2671: effective storage mode — legacy/shadow/full, including
-            // the encryption-blocked downgrade. Display-only, from the env the
-            // store actually resolved.
+            // #2671: effective storage mode — shadow/full, or the "legacy"
+            // posture when there is no unified store (persistence disabled /
+            // sidecar closed). Display-only, from the env the store resolved.
             storage: storageStatusLabel(),
             // ⚡ext marker: blocks whose summaries the external summary
             // chain wrote. Display-only set, computed from compressCallId.
@@ -2899,9 +2899,9 @@ export async function handlePluginTool(
                     // unified store — persistence disabled or sidecar closed)
                     // warns and moves on instead of 500ing the fold.
                     try {
-                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                        getStore().setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
                     } catch (err) {
-                        loggerLog("warn", `[plugin] threads re-anchor stamp failed for ${session.id} — the next threads-continue may CONTINUE a stale upstream thread (${err instanceof Error ? err.message : String(err)})`);
+                        deps.log("warn", `[${session.id}] [plugin] threads re-anchor stamp failed — the next threads-continue may CONTINUE a stale upstream thread (${err instanceof Error ? err.message : String(err)})`);
                     }
                     // #9076: the compress fold retires the ledger row the client's
                     // incremental anchor points at, and the receipt below is the next
