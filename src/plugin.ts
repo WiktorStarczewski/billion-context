@@ -375,7 +375,7 @@ const MAX_PLUGIN_CONVERSATIONS = 1024;
 // #5753: the routing table rides the UNIFIED storage (kv_store namespace
 // "plugin-conversations", single row "table" holding id→{sessionId,lastSeen})
 // under the #5548 carrier rules: kv primary once hydrated, the legacy file
-// kept as pre-hydration fallback + sole carrier on legacy-only instances,
+// kept as pre-hydration fallback + sole carrier on instances without a unified store,
 // one-time migration on first hydration. Side benefit vs the file: sqlite
 // atomicity removes the torn-write class that spawned the .corrupt backups.
 const CONV_NS = "plugin-conversations";
@@ -2895,7 +2895,14 @@ export async function handlePluginTool(
                     // re-CREATEs (re-uploads the folded view) instead of CONTINUEing a
                     // stale upstream thread. The relay clears it at the CREATE's
                     // res-done (handoff-response.ts); a failed forward leaves it set.
-                    getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                    // Mirror save()'s contract (#9270): a failed ext write (no
+                    // unified store — persistence disabled or sidecar closed)
+                    // warns and moves on instead of 500ing the fold.
+                    try {
+                        getStore()?.setSessionExt(session.id, THREADS_REANCHOR_KEY, true);
+                    } catch (err) {
+                        loggerLog("warn", `[plugin] threads re-anchor stamp failed for ${session.id} — the next threads-continue may CONTINUE a stale upstream thread (${err instanceof Error ? err.message : String(err)})`);
+                    }
                     // #9076: the compress fold retires the ledger row the client's
                     // incremental anchor points at, and the receipt below is the next
                     // thing the client sees — so mint a fresh anchor ON the receipt and
