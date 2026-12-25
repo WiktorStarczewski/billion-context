@@ -19,7 +19,7 @@ import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, dropPartialBlocksOnRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type PendingRetrieval, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
@@ -507,15 +507,9 @@ export async function prepareAnthropic(
         const rewrite = !dshRebased
             ? detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome)
             : undefined;
-        let boundaryMarkedPreKernel = false;
-        if (rewrite?.detected && session.state.blocks.length > 0) {
-            const incomingIds = new Set(msgs.map((m) => m.id));
-            markCompactionBoundary(session);
-            session.state.blocks = session.state.blocks.filter(
-                (b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => incomingIds.has(id)),
-            );
-            boundaryMarkedPreKernel = true;
-        }
+        const boundaryMarkedPreKernel = rewrite?.detected
+            ? dropPartialBlocksOnRewrite(session, new Set(msgs.map((m) => m.id)), activeBefore)
+            : false;
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;

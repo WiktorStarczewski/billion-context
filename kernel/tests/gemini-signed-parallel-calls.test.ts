@@ -5,6 +5,10 @@ import { createInitialState } from "../src/state.js";
 import { defaultConfig } from "../src/config.js";
 import { googleToCore, coreToGoogle, type GoogleRequestBody } from "../src/wire/google.js";
 import { computeIntegrityWithdrawals } from "../src/turn-integrity.js";
+import { prune } from "../src/prune.js";
+import { hideAbsorbedMessages } from "../src/absorb.js";
+import { syncBlocks } from "../src/sync.js";
+import type { CompressionBlock, CoreMessage } from "../src/types.js";
 import type { BiliMessage } from "../src/wire/bili-message.js";
 
 function makeParallelGoogleBody(trailingUserCount = 2): GoogleRequestBody {
@@ -114,4 +118,121 @@ test("gemini parallel functionCall: folding entire signed burst together remains
   assert.equal(res.withdrawn.size, 0);
   assert.equal(res.splitTurnCount, 0);
   assert.equal(res.splitPairCount, 0);
+});
+
+function makeBlock(
+  overrides: Partial<CompressionBlock> & { blockId: string },
+): CompressionBlock {
+  return {
+    runId: "r1",
+    tier: 1,
+    summary: "old summary",
+    directMessageIds: [],
+    effectiveMessageIds: [],
+    directBlockIds: [],
+    createdAt: 0,
+    survivedCount: 0,
+    generation: "young",
+    active: true,
+    ...overrides,
+  };
+}
+
+test("prune: keeps signed parallel functionCall burst intact when block covers only signed first call", () => {
+  const { msgs } = googleToCore(makeParallelGoogleBody(2));
+  const calls = msgs.filter((m) => m.contentType === "tool-call");
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b1", effectiveMessageIds: [calls[0]!.id] }),
+  );
+
+  const out = prune(msgs, state, { injectSummaries: false });
+  const rebuilt = coreToGoogle(out as BiliMessage[]);
+  const toolTurn = rebuilt.find(
+    (c) => c.role === "model" && c.parts.some((p) => p.functionCall !== undefined),
+  );
+  assert.ok(toolTurn, "expected parallel tool turn to survive");
+  const fcParts = toolTurn!.parts.filter((p) => p.functionCall !== undefined);
+  assert.equal(fcParts.length, 5);
+  assert.equal(fcParts[0]!.thoughtSignature, "sig-abc");
+});
+
+test("prune: keeps signed parallel functionCall burst intact when block covers only signed call's tool-result", () => {
+  const { msgs } = googleToCore(makeParallelGoogleBody(2));
+  const calls = msgs.filter((m) => m.contentType === "tool-call");
+  const firstResult = msgs.find(
+    (m) => m.contentType === "tool-result" && m.toolCallId === calls[0]!.toolCallId,
+  )!;
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b1", effectiveMessageIds: [firstResult.id] }),
+  );
+
+  const out = prune(msgs, state, { injectSummaries: false });
+  const rebuilt = coreToGoogle(out as BiliMessage[]);
+  const toolTurn = rebuilt.find(
+    (c) => c.role === "model" && c.parts.some((p) => p.functionCall !== undefined),
+  );
+  assert.ok(toolTurn, "expected parallel tool turn to survive");
+  const fcParts = toolTurn!.parts.filter((p) => p.functionCall !== undefined);
+  assert.equal(fcParts.length, 5);
+  assert.equal(fcParts[0]!.thoughtSignature, "sig-abc");
+});
+
+test("hideAbsorbedMessages: keeps signed parallel functionCall burst intact when signed first call+result is absorbed", () => {
+  const { msgs } = googleToCore(makeParallelGoogleBody(2));
+  const calls = msgs.filter((m) => m.contentType === "tool-call");
+  const firstResult = msgs.find(
+    (m) => m.contentType === "tool-result" && m.toolCallId === calls[0]!.toolCallId,
+  )!;
+  const state = createInitialState();
+  state.absorbed = [
+    {
+      ref: "m00004",
+      callMessageId: calls[0]!.id,
+      resultMessageId: firstResult.id,
+      toolName: "read_file",
+      summary: "absorbed",
+      absorbedAt: 1,
+    },
+  ];
+
+  const out = hideAbsorbedMessages(msgs, state);
+  const rebuilt = coreToGoogle(out as BiliMessage[]);
+  const toolTurn = rebuilt.find(
+    (c) => c.role === "model" && c.parts.some((p) => p.functionCall !== undefined),
+  );
+  assert.ok(toolTurn, "expected parallel tool turn to survive");
+  const fcParts = toolTurn!.parts.filter((p) => p.functionCall !== undefined);
+  assert.equal(fcParts.length, 5);
+  assert.equal(fcParts[0]!.thoughtSignature, "sig-abc");
+});
+
+test("syncBlocks: does not resurrect inactive 10-message block on 1/10 collision or freshFold, resurrects at >= 50%", () => {
+  const ids = Array.from({ length: 10 }, (_, i) => `h_${String(i).padStart(16, "0")}`);
+  const msg = (id: string): CoreMessage => ({ id, role: "user", contentType: "text", text: id });
+  const state = createInitialState();
+  state.blocks.push(
+    makeBlock({ blockId: "b1", active: false, effectiveMessageIds: ids }),
+  );
+
+  // 1/10 collision must not resurrect.
+  const collision = syncBlocks([msg(ids[0]!)], state);
+  assert.equal(collision.state.blocks[0]!.active, false);
+
+  // freshFold (visible compress call) must not resurrect an already-inactive block.
+  const compressCall: CoreMessage = {
+    id: "cc-1",
+    role: "assistant",
+    contentType: "tool-call",
+    toolName: "compress",
+    toolCallId: "call-compress-1",
+    text: "{}",
+  };
+  const withFreshFold = syncBlocks([compressCall, msg("other")], state);
+  assert.equal(withFreshFold.state.blocks[0]!.active, false);
+
+  // 5/10 (>= 50%) return restores activity.
+  const majority = syncBlocks(ids.slice(0, 5).map(msg), state);
+  assert.equal(majority.state.blocks[0]!.active, true);
 });

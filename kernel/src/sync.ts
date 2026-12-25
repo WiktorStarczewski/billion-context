@@ -199,6 +199,7 @@ export function syncBlocks(
       block.active = true;
       continue;
     }
+    const wasActive = block.active;
     block.active = true;
     // A block whose raw messages were replaced by its rendered summary
     // (pruned view) is still present — the summary IS the block's visible
@@ -209,16 +210,27 @@ export function syncBlocks(
     // interval — the host restored/re-stamped the originals (fresh ids, same
     // positions), and the positional claim survives the id churn that the
     // id-membership check above just missed.
+    // An already-inactive block requires a majority of its effective ids to
+    // return before resurrecting, so a single content-hash collision after a
+    // client history rewrite cannot wake a dead block and fold live messages.
+    let presentCount = 0;
+    for (const id of block.effectiveMessageIds) {
+      if (presentBases.has(baseIdOf(id))) presentCount++;
+    }
+    const idsPresent = wasActive
+      ? presentCount > 0
+      : presentCount > 0 && presentCount * 2 >= block.effectiveMessageIds.length;
     const stillPresent =
-      block.effectiveMessageIds.some((id) => presentBases.has(baseIdOf(id))) ||
+      idsPresent ||
       presentIds.has(summaryMessageId(block.blockId)) ||
       blockSeqPresent(block, messages);
     // 2026-12-04: while a compress exchange is visible (freshFold) the server
     // strips that turn's carriers, so a freshly-folded block's presence signals
     // are transiently absent — deactivating it would break decompress on a fold
-    // the user can still see. Gate the deactivation on NOT being a fresh fold;
-    // host truncation (no visible exchange) still deactivates (truncation-fork).
-    if (!stillPresent && !freshFold) {
+    // the user can still see. Gate the deactivation on NOT being a fresh fold
+    // (and only for already-active blocks, so a fresh fold cannot resurrect a
+    // dead block); host truncation (no visible exchange) still deactivates.
+    if (!stillPresent && (!freshFold || !wasActive)) {
       block.active = false;
       deactivated.push(block.blockId);
     }

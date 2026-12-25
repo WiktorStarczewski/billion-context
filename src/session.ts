@@ -1961,6 +1961,29 @@ export function markCompactionBoundary(session: Session): void {
     markDirty(session);
 }
 
+/** #1001: pre-kernel drop for blocks whose covered ids are not all present
+ *  verbatim on the incoming wire after a silent history rewrite. Adds every
+ *  dropped blockId to activeBefore so applyCompactionArchive records it even
+ *  if it was already inactive on an earlier turn. */
+export function dropPartialBlocksOnRewrite(
+    session: Session,
+    incomingIds: ReadonlySet<string>,
+    activeBefore: Set<string>,
+): boolean {
+    if (session.state.blocks.length === 0) return false;
+    const kept = [];
+    for (const b of session.state.blocks) {
+        if (b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => incomingIds.has(id))) {
+            kept.push(b);
+        } else {
+            activeBefore.add(b.blockId);
+        }
+    }
+    session.state.blocks = kept;
+    markCompactionBoundary(session);
+    return true;
+}
+
 type PreCompactionArchive = Record<string, { at: number; reason: string }>;
 
 function readPreCompactionArchive(session: Session): PreCompactionArchive {

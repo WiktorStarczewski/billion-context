@@ -19,12 +19,12 @@ import { maybeSnapshotView } from "./snapshot-render.js";
 import { storedMessagesFor, storedRowLookupFor } from "../fold-decomposition-lookup.js";
 import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
-import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
+import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, dropPartialBlocksOnRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
-import { carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
+import { carriesContextSummaryCheckpoint, carriesDshLocalCompactionSummary, DSH_LOCAL_COMPACTION_MIN_MISSING } from "./dsh-compaction-guard.js";
 import { carriesBiliSnapshotCheckpoint } from "./dsh-authored-compaction.js";
 import { ABSORB_TOOL_NAME, READ_ORIGINAL_IMAGE_TOOL_GOOGLE, RULE_TOOL_GOOGLE, absorbToolsFor, blockOpsTools, buildAbsorbSystemPrompt, buildAcpTagsOnlyPrompt, buildCompressSystemPrompt, retrieveToolsFor, withFirstSightDrain, withMarkerIntegrityNote, withMcpDialectNote, withSummaryBudgetNote, withProjectAttribution } from "../compress-tool.js";
 import { absorbToolName, applyAbsorbView, storeEffectiveAbsorb } from "../absorb.js";
@@ -310,19 +310,35 @@ export async function prepareGoogle(
         // checkpoint framing in resent history AND decimated fold coverage;
         // detection runs BEFORE reconcileFoldCoverage/processTurn. No known
         // dsh+google traffic yet — this closes the same hole on the fourth wire.
+        let nativeRebased = false;
         if (!isTitleGen && laneDecisions.profile.compactsClientSide && session.state.blocks.some((b) => b.active)) {
             const coveredBeforeDshCompact = coveredRealHistoryIds(session.state.blocks); // #2627: same real-history caliber
             const dshGap = foldCoverage(coveredBeforeDshCompact, msgs.map((m) => m.id));
-            if (dshGap && (carriesDshLocalCompactionSummary(msgs) || carriesBiliSnapshotCheckpoint(msgs))) {
+            if (dshGap && (carriesDshLocalCompactionSummary(msgs, knownRefsBefore) || carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore))) {
                 const missing = dshGap.expected - dshGap.matched;
                 if (missing >= DSH_LOCAL_COMPACTION_MIN_MISSING && missing * 2 >= dshGap.expected) {
                     // #3733: our own <bili-snapshot v1 …/> tag = authored checkpoint.
-                    const authored = carriesBiliSnapshotCheckpoint(msgs);
+                    const authored = carriesBiliSnapshotCheckpoint(msgs, knownRefsBefore);
                     if (authored) session.metadata.dshAuthoredCheckpointLanded = true;
                     recordConflict(session, "native-compaction", `dsh native compaction: ${missing}/${dshGap.expected} covered id(s) replaced by the compacted history; ACP state rebased (#2432)`);
                     log(authored ? "info" : "warn", `[${sessionId}] dsh ${authored ? "AUTHORED checkpoint landed" : "native compaction detected"} (${dshGap.matched}/${dshGap.expected} covered id(s) retained, checkpoint framing in resent history) — ${authored ? "rebasing ACP state onto the authored bili-snapshot checkpoint (#3733)" : "rebasing ACP state onto the compacted history (#2432)"}`);
                     markNativeCompactionBoundary(session);
-                    reconcileNativeCompactionBoundary(session);
+                    nativeRebased = reconcileNativeCompactionBoundary(session);
+                }
+            }
+        }
+        if (!nativeRebased && !isTitleGen && session.state.blocks.length > 0 && carriesContextSummaryCheckpoint(msgs, knownRefsBefore)) {
+            const coveredAll = coveredRealHistoryIds(
+                session.state.blocks.map((b) => ({ active: !b.expanded, effectiveMessageIds: b.effectiveMessageIds })),
+            );
+            const csGap = foldCoverage(coveredAll, msgs.map((m) => m.id));
+            if (csGap) {
+                const missing = csGap.expected - csGap.matched;
+                if (missing >= 1 && missing * 2 >= csGap.expected) {
+                    recordConflict(session, "native-compaction", `client native compaction (<CONTEXT_SUMMARY>): ${missing}/${csGap.expected} covered id(s) replaced; ACP state rebased`);
+                    log("warn", `[${sessionId}] native compaction detected (<CONTEXT_SUMMARY>, ${csGap.matched}/${csGap.expected} covered id(s) retained) - rebasing ACP state onto compacted history`);
+                    markNativeCompactionBoundary(session);
+                    nativeRebased = reconcileNativeCompactionBoundary(session);
                 }
             }
         }
@@ -356,16 +372,12 @@ export async function prepareGoogle(
         // mostly missing ids can stay active on a single hash-colliding id
         // (after ClusterCounter resets) and retroactively fold out a signed
         // functionCall from a new parallel turn.
-        const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
-        let boundaryMarkedPreKernel = false;
-        if (rewrite.detected && session.state.blocks.length > 0) {
-            const incomingIds = new Set(msgs.map((m) => m.id));
-            markCompactionBoundary(session);
-            session.state.blocks = session.state.blocks.filter(
-                (b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => incomingIds.has(id)),
-            );
-            boundaryMarkedPreKernel = true;
-        }
+        const rewrite = !nativeRebased
+            ? detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome)
+            : undefined;
+        const boundaryMarkedPreKernel = rewrite?.detected
+            ? dropPartialBlocksOnRewrite(session, new Set(msgs.map((m) => m.id)), activeBefore)
+            : false;
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
@@ -461,7 +473,7 @@ export async function prepareGoogle(
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
         // #1001: a silent client history rewrite takes the same archive+prune path
         // as an announced /compact boundary.
-        {
+        if (rewrite !== undefined) {
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
                 // covered id on the wire; adopt instead of destroying.

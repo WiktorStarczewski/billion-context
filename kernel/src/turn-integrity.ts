@@ -136,7 +136,7 @@ export interface IntegrityPre {
   groups: string[][];
 }
 
-function hasThoughtSignature(msg: CoreMessage): boolean {
+export function hasThoughtSignature(msg: CoreMessage): boolean {
   const m = msg as CoreMessage & {
     googleThoughtSignature?: string;
     thinkingSignature?: string;
@@ -147,6 +147,109 @@ function hasThoughtSignature(msg: CoreMessage): boolean {
     (typeof m.thinkingSignature === "string" &&
       m.thinkingSignature.length > 0)
   );
+}
+
+/**
+ * View-time safety net for signed parallel tool-call bursts (Gemini validates
+ * thoughtSignature on the first functionCall part of a model turn). Given the
+ * set of message indices a view pass plans to drop, un-drop any consecutive
+ * assistant run (plus its paired tool results) where a signed part would be
+ * dropped directly or indirectly (all paired results dropped) while a
+ * non-reasoning assistant part (text or tool-call) of the same run survives.
+ *
+ * Call-to-result pairing uses directional order matching #3046: a call at
+ * index `i` pairs only with tool-results strictly after `i` and before the
+ * next call with the same toolCallId.
+ */
+export function withdrawSignedParallelCallDrops(
+  messages: CoreMessage[],
+  dropped: Set<number>,
+): void {
+  if (dropped.size === 0) return;
+
+  const callsById = new Map<string, number[]>();
+  const resultsById = new Map<string, number[]>();
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (typeof m.toolCallId !== "string") continue;
+    if (m.role === "assistant" && m.contentType === "tool-call") {
+      const list = callsById.get(m.toolCallId);
+      if (list) list.push(i);
+      else callsById.set(m.toolCallId, [i]);
+    } else if (m.contentType === "tool-result") {
+      const list = resultsById.get(m.toolCallId);
+      if (list) list.push(i);
+      else resultsById.set(m.toolCallId, [i]);
+    }
+  }
+
+  const pairedResultsByCallIdx = new Map<number, number[]>();
+  for (const [callId, callIdxs] of callsById) {
+    const resIdxs = resultsById.get(callId);
+    if (!resIdxs) continue;
+    let p = 0;
+    for (let c = 0; c < callIdxs.length; c++) {
+      const start = callIdxs[c]!;
+      const nextCall =
+        c + 1 < callIdxs.length ? callIdxs[c + 1]! : messages.length;
+      while (p < resIdxs.length && resIdxs[p]! <= start) p++;
+      const paired: number[] = [];
+      while (p < resIdxs.length && resIdxs[p]! < nextCall) {
+        paired.push(resIdxs[p]!);
+        p++;
+      }
+      if (paired.length > 0) pairedResultsByCallIdx.set(start, paired);
+    }
+  }
+
+  for (let i = 0; i < messages.length; ) {
+    if (messages[i]!.role !== "assistant") {
+      i++;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd + 1 < messages.length && messages[runEnd + 1]!.role === "assistant") {
+      runEnd++;
+    }
+
+    let anySignedDropped = false;
+    let anySurvives = false;
+    for (let p = i; p <= runEnd; p++) {
+      const m = messages[p]!;
+      const paired =
+        m.contentType === "tool-call"
+          ? pairedResultsByCallIdx.get(p)
+          : undefined;
+      const effDropped =
+        dropped.has(p) ||
+        (paired !== undefined &&
+          paired.length > 0 &&
+          paired.every((r) => dropped.has(r)));
+      if (effDropped && hasThoughtSignature(m)) {
+        anySignedDropped = true;
+      }
+      if (
+        (m.contentType === "tool-call" && !effDropped) ||
+        (m.contentType === "text" && !dropped.has(p))
+      ) {
+        anySurvives = true;
+      }
+    }
+
+    if (anySignedDropped && anySurvives) {
+      for (let p = i; p <= runEnd; p++) {
+        dropped.delete(p);
+        if (messages[p]!.contentType === "tool-call") {
+          const paired = pairedResultsByCallIdx.get(p);
+          if (paired) {
+            for (const r of paired) dropped.delete(r);
+          }
+        }
+      }
+    }
+
+    i = runEnd + 1;
+  }
 }
 
 /** One-pass build of {@link IntegrityPre} for a message array. */

@@ -276,6 +276,29 @@ export function carriesDshLocalCompactionSummary(
     return false;
 }
 
+export const CONTEXT_SUMMARY_OPEN_TAG = "\x3cCONTEXT_SUMMARY\x3e";
+export const CONTEXT_SUMMARY_PREAMBLE =
+    "The following is a summary of the conversation history";
+
+/** True when a freshly-landed client <CONTEXT_SUMMARY> checkpoint (e.g.
+ *  Antigravity /compact) is present in the resent history. Uses the same
+ *  three-gate discipline as carriesDshLocalCompactionSummary (#2621/#4438):
+ *  user plain-text carrier, novel id not in knownIds, and standalone opening. */
+export function carriesContextSummaryCheckpoint(
+    msgs: readonly { id?: unknown; role?: unknown; contentType?: unknown; text?: unknown; content?: unknown }[],
+    knownIds?: ReadonlySet<string>,
+): boolean {
+    for (const m of msgs) {
+        if (m.role !== "user" || (m.contentType !== undefined && m.contentType !== "text")) continue;
+        if (knownIds !== undefined && typeof m.id === "string" && knownIds.has(m.id)) continue;
+        const text = typeof m.text === "string" && m.text !== "" ? m.text : textOfContent(m.content);
+        if (text === "") continue;
+        const head = text.trimStart();
+        if (head.startsWith(CONTEXT_SUMMARY_OPEN_TAG) && head.includes(CONTEXT_SUMMARY_PREAMBLE)) return true;
+    }
+    return false;
+}
+
 export type Refusal = { status: number; body: unknown };
 
 const REFUSAL_MESSAGE =
