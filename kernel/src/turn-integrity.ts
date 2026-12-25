@@ -124,6 +124,10 @@ export interface IntegrityWithdrawals {
 export interface IntegrityPre {
   reasoningIds: Set<string>;
   callIds: Set<string>;
+  /** Tool-call message ids carrying a thought signature (Gemini signs only
+   *  the first functionCall of a parallel burst; folding it while leaving an
+   *  unsigned sibling visible triggers HTTP 400). */
+  signedCallIds: Set<string>;
   /** The tool-call messages themselves (id present) — the fixed-point pair
    *  loop iterates these instead of re-scanning ALL messages per pass. */
   callMessages: CoreMessage[];
@@ -132,10 +136,24 @@ export interface IntegrityPre {
   groups: string[][];
 }
 
+function hasThoughtSignature(msg: CoreMessage): boolean {
+  const m = msg as CoreMessage & {
+    googleThoughtSignature?: string;
+    thinkingSignature?: string;
+  };
+  return (
+    (typeof m.googleThoughtSignature === "string" &&
+      m.googleThoughtSignature.length > 0) ||
+    (typeof m.thinkingSignature === "string" &&
+      m.thinkingSignature.length > 0)
+  );
+}
+
 /** One-pass build of {@link IntegrityPre} for a message array. */
 export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   const reasoningIds = new Set<string>();
   const callIds = new Set<string>();
+  const signedCallIds = new Set<string>();
   const callMessages: CoreMessage[] = [];
   const callIdByMessageId = new Map<string, string>();
   const resultIdByCallId = new Map<string, string>();
@@ -144,6 +162,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
     if (m.contentType === "reasoning") reasoningIds.add(m.id);
     if (m.role === "assistant" && m.contentType === "tool-call") {
       callIds.add(m.id);
+      if (hasThoughtSignature(m)) signedCallIds.add(m.id);
       callMessages.push(m);
       if (typeof m.toolCallId === "string") {
         callIdByMessageId.set(m.id, m.toolCallId);
@@ -158,6 +177,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   return {
     reasoningIds,
     callIds,
+    signedCallIds,
     callMessages,
     callIdByMessageId,
     resultIdByCallId,
@@ -209,6 +229,7 @@ export function computeIntegrityWithdrawals(
   const built = pre ?? buildIntegrityPre(messages);
   const reasoningIds = built.reasoningIds;
   const callIds = built.callIds;
+  const signedCallIds = built.signedCallIds;
   const callIdByMessageId = built.callIdByMessageId;
   const resultIdByCallId = built.resultIdByCallId;
   const groups = built.groups;
@@ -222,7 +243,10 @@ export function computeIntegrityWithdrawals(
       const foldHasReasoning = group.some(
         (id) => remaining.has(id) && reasoningIds.has(id),
       );
-      if (!foldHasReasoning) continue;
+      const foldHasSignedCall = group.some(
+        (id) => remaining.has(id) && signedCallIds.has(id),
+      );
+      if (!foldHasReasoning && !foldHasSignedCall) continue;
       const keptHasCall = group.some(
         (id) =>
           !remaining.has(id) &&

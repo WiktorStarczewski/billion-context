@@ -350,6 +350,22 @@ export async function prepareGoogle(
         // nudge-carrying request rolls the cadence back to pre-turn (lane
         // mirror of the anthropic-lane fix).
         nudgeStampsBefore = nudgeStampsOf(session);
+        // #1001: detect silent client history rewrite (e.g. native /compact)
+        // BEFORE processTurn and drop any block whose covered ids are not all
+        // present verbatim on the incoming wire. Without this, a block with
+        // mostly missing ids can stay active on a single hash-colliding id
+        // (after ClusterCounter resets) and retroactively fold out a signed
+        // functionCall from a new parallel turn.
+        const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
+        let boundaryMarkedPreKernel = false;
+        if (rewrite.detected && session.state.blocks.length > 0) {
+            const incomingIds = new Set(msgs.map((m) => m.id));
+            markCompactionBoundary(session);
+            session.state.blocks = session.state.blocks.filter(
+                (b) => b.effectiveMessageIds.length > 0 && b.effectiveMessageIds.every((id) => incomingIds.has(id)),
+            );
+            boundaryMarkedPreKernel = true;
+        }
         const turn = core.processTurn({ messages: renderMsgs, state: session.state, config: loopConfig, tokenCount, tokenCountSource, renderTags: renderStrategy, contentStore: contentStoreOf(session) });
         session.state = turn.state;
         const nudgeHeldAfterReject = session.transient?.nudgeHeldAfterReject === true;
@@ -444,10 +460,8 @@ export async function prepareGoogle(
         log("info", diagNudge(turn, sessionId, tokenCount, config.modelContextLimit, model, willInjectNudge, decideTier1Arm && !decideFallbackOverride, surfaceOffDetail(laneDecisions, opts.compress.injectTool)));
         processedMessages = stripKernelSummaries(turn.messages, turn.state);
         // #1001: a silent client history rewrite takes the same archive+prune path
-        // as an announced /compact boundary — syncBlocks above has already
-        // deactivated the blocks whose sources left the context.
+        // as an announced /compact boundary.
         {
-            const rewrite = detectUnannouncedHistoryRewrite(session, knownRefsBefore, msgs.map((m) => m.id), reconcileOutcome);
             if (rewrite.churnExplained) {
                 // #4131: cross-build id re-mint (#3642) — fold-reconcile found every
                 // covered id on the wire; adopt instead of destroying.
@@ -456,7 +470,7 @@ export async function prepareGoogle(
             } else if (rewrite.detected) {
                 log("warn", `[${sessionId}] unannounced client history rewrite detected (${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known) — marking compaction boundary (#1001)`);
                 recordConflict(session, "unannounced-rewrite", `${rewrite.knownIncoming}/${rewrite.incomingTotal} incoming message(s) carry pre-turn refs of ${rewrite.knownBefore} known`);
-                markCompactionBoundary(session);
+                if (!boundaryMarkedPreKernel) markCompactionBoundary(session);
             }
         }
         applyCompactionArchive(session, activeBefore, new Set(msgs.map((m) => m.id)), log);
